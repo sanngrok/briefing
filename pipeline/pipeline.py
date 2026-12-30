@@ -1176,6 +1176,58 @@ def notify_briefing(tickers):
 
 
 # ======================================================================
+# 중복 실행 가드 (DB 직접 확인)
+# ======================================================================
+# 워크플로의 셸 가드(.github/workflows/pipeline.yml)는 Render 서빙 API 로 오늘 리포트를
+# 확인한다. 그 API 가 429(레이트리밋)·5xx 를 돌려주면 가드가 '오늘 리포트 없음'으로
+# 오판해 파이프라인을 다시 돌린다. 메일이 붙은 뒤로는 그것이 곧 중복 발송이었다 —
+# 2026-12-29 하루에 429 세 번으로 네 통이 나갔고, 18:06 예비 cron 은 리포트를
+# flash-lite 로 덮어쓴 뒤 지연 메일까지 보냈다.
+#
+# 그래서 GitHub Actions 에서 돌 때는 시작하자마자 reports 테이블을 Supabase 에서
+# 직접 한 번 더 본다. 서빙 API 와 달리 레이트리밋이 없고, 이미 있는 날은 아무것도
+# 쓰지 않고 끝내므로 리포트 덮어쓰기와 메일 재발송이 모두 막힌다.
+def workflow_force_requested(event_path: str | None = None) -> bool:
+    """workflow_dispatch 의 force 입력이 true 였는지. (GITHUB_EVENT_PATH 페이로드를 읽는다)
+
+    schedule 이벤트처럼 inputs 가 없거나 로컬 실행이면 False 다. 파일을 읽지 못해도
+    False — 판정을 못 하면 중복 발송을 하지 않는 쪽으로 기운다.
+    """
+    path = event_path if event_path is not None else os.environ.get("GITHUB_EVENT_PATH")
+    if not path:
+        return False
+    try:
+        with open(path, encoding="utf-8") as f:
+            event = json.load(f)
+    except (OSError, ValueError):
+        return False
+    force = (event.get("inputs") or {}).get("force")
+    return str(force).strip().lower() == "true"
+
+
+def today_report_exists(report_date=None) -> bool:
+    """오늘(scope=market) 리포트가 reports 에 이미 저장돼 있는지 DB 에서 직접 확인한다."""
+    d = (report_date or TODAY).isoformat()
+    rows = (get_sb().table("reports").select("date")
+            .eq("scope", "market").eq("date", d).limit(1).execute().data)
+    return bool(rows)
+
+
+def skip_if_already_briefed(env=None, report_date=None) -> bool:
+    """GitHub Actions 실행이고 force 가 아니며 오늘 리포트가 이미 있으면 True.
+
+    True 면 main() 이 수집·LLM·메일을 모두 건너뛰고 끝낸다. 로컬 실행(로컬에서 직접
+    재생성하거나 --notify-only 를 쓰는 경우)은 이 가드를 타지 않는다.
+    """
+    env = os.environ if env is None else env
+    if env.get("GITHUB_ACTIONS") != "true":
+        return False
+    if workflow_force_requested(env.get("GITHUB_EVENT_PATH")):
+        return False
+    return today_report_exists(report_date)
+
+
+# ======================================================================
 def main(notify_only=False):
     tickers = get_sb().table("tickers").select("*").eq("active", True).execute().data
     if not tickers:
@@ -1184,6 +1236,9 @@ def main(notify_only=False):
     if notify_only:
         # 이미 저장된 오늘 데이터로 알림만 다시 보낸다(설정 확인용, LLM 호출 없음).
         notify_briefing(tickers)
+        return
+    if skip_if_already_briefed():
+        print("[guard] 오늘 리포트가 이미 있다 — 중복 실행이므로 건너뛴다(다시 만들려면 force 입력).")
         return
     collect_prices(tickers)
     new_items = collect_news(tickers)
